@@ -321,7 +321,7 @@ def provider_key_missing() -> bool:
 # ---------------------------------------------------------------------------
 
 def _pick_worker_count(total_terms: int) -> int:
-    return max(4, min(MAX_WORKERS, max(4, total_terms // 5)))
+    return max(1, min(MAX_WORKERS, max(4, total_terms // 5)))
 
 
 def run_batches(terms, cache, batch_size, workers, target_langs,

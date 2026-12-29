@@ -12,7 +12,7 @@ ERPNext-Czech-Uctova-Osnova-COA-Converter handles accounting taxonomy and LLM tr
 
 1. **No Sensitive Account Numbers or Ledgers**: Standard Czech chart of accounts (Decree 500/2002 Sb.) is public regulatory schema. However, never commit private organizational ledgers or confidential financial records.
 2. **API Key Protection**: AI translation uses external LLM APIs (Anthropic Claude or OpenAI). Keys must be passed via environment variables (`.env`) and never committed into git or exposed in client responses.
-3. **File Upload Hardening**: Uploaded chart of accounts files are parsed in isolated memory streams with strict size and format validation (CSV/PDF).
+3. **File Upload Hardening**: Uploaded chart of accounts files are parsed in isolated memory streams with bounded CSV/XML reads and mode-specific validation. Use only public accounting taxonomy, not private ledgers. The web service is a single-worker demo by default; require an authenticated gateway and resource limits for multi-user exposure.
 
 ## Reporting a Vulnerability
 
