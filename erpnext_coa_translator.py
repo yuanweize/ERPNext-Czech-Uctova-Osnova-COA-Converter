@@ -14,7 +14,7 @@ Usage:
     python erpnext_coa_translator.py
 
     # Public sector – requires input file
-    python erpnext_coa_translator.py --mode public_sector --input public_sector_data/uctosnova.xml --offline
+    python erpnext_coa_translator.py --mode public_sector --input data/public_sector_data/uctosnova.xml --offline
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ def process(mode: str, input_file: str, offline: bool, output_dir: str) -> str:
         parser = CommercialParser(csv_path=input_file if input_file else None)
     else:
         if not input_file:
-            input_file = os.path.join(CURRENT_DIR, "public_sector_data", "uctosnova.xml")
+            input_file = os.path.join(CURRENT_DIR, "data", "public_sector_data", "uctosnova.xml")
         parser = PublicSectorParser(input_file=input_file)
 
     print(f"📋 Parser: {parser.description()}")
@@ -173,7 +173,7 @@ def parse_args():
         "--input",
         default="",
         help="Input file path. Commercial mode uses built-in data by default. "
-             "Public sector mode defaults to public_sector_data/uctosnova.xml.",
+             "Public sector mode defaults to data/public_sector_data/uctosnova.xml.",
     )
     parser.add_argument(
         "--offline",

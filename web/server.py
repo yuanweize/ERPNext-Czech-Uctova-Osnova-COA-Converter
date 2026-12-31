@@ -10,6 +10,7 @@ import csv
 import io
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -19,7 +20,8 @@ from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.formparsers import MultiPartException
 
 import xml.etree.ElementTree as ET
 
@@ -30,6 +32,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# Bound file data plus multipart headers and settings, independently of parser spooling.
+MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 MAX_JOBS = int(os.getenv("MAX_JOBS", "100"))
 MAX_QUEUE = int(os.getenv("MAX_QUEUE", "50"))
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "3600"))
@@ -52,7 +56,63 @@ class JobState:
     api_key: Optional[str] = None
 
 
+class JobRequestSizeLimit:
+    """Reject oversized requests before multipart parsing can spool them to disk."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"].rstrip("/") != "/api/jobs"):
+            await self.app(scope, receive, send)
+            return
+
+        limit = MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+        detail = "Job request body too large"
+        # Content-Length is only an optimization: stream accounting also covers
+        # chunked, missing, or understated length headers.
+        try:
+            lengths = [int(value) for name, value in scope.get("headers", [])
+                       if name.lower() == b"content-length"]
+        except ValueError:
+            await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(scope, receive, send)
+            return
+        if any(length < 0 for length in lengths):
+            await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(scope, receive, send)
+            return
+        if any(length > limit for length in lengths):
+            await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+            return
+
+        consumed = 0
+        overflow = False
+
+        async def bounded_receive():
+            nonlocal consumed, overflow
+            message = await receive()
+            if message["type"] == "http.request":
+                consumed += len(message.get("body", b""))
+                if consumed > limit:
+                    overflow = True
+                    # Older Starlette multipart parsers explicitly close any
+                    # partially opened files on this exception.
+                    raise MultiPartException(detail)
+            return message
+
+        async def bounded_send(message):
+            if overflow and message["type"] == "http.response.start":
+                # Request.form turns MultiPartException into HTTP 400; the
+                # actual problem is the size limit, so preserve its detail
+                # while returning the correct HTTP 413.
+                message = {**message, "status": 413}
+            await send(message)
+
+        await self.app(scope, bounded_receive, bounded_send)
+
+
 app = FastAPI(title="ERPNext COA Converter")
+app.add_middleware(JobRequestSizeLimit)
 
 _job_queue: "asyncio.Queue[str]" = asyncio.Queue()
 _jobs: Dict[str, JobState] = {}
@@ -126,7 +186,8 @@ def _detect_input_kind(content: bytes) -> Tuple[str, str]:
     # Commercial CSV (comma-delimited)
     reader2 = csv.DictReader(io.StringIO(text))
     headers2 = set(reader2.fieldnames or [])
-    comm_headers = {"account_number", "name_cz", "account_class"}
+    comm_headers = {"account_number", "name_cz", "account_class",
+                    "account_group", "type", "balance_side"}
     if comm_headers.issubset(headers2):
         return "commercial_csv", ".csv"
 
@@ -146,71 +207,88 @@ async def _emit(job: JobState, event: Dict[str, Any]):
         pass
 
 
+# Every job starts from deployment defaults, never the previous caller's values.
+# Provider credentials submitted by one caller must not persist for another job.
+_RUNTIME_DEFAULTS = {
+    "currency": converter.CURRENCY,
+    "output_prefix": converter.OUTPUT_PREFIX,
+    "limit": te.LIMIT,
+    "max_workers": te.MAX_WORKERS,
+    "batch_size": te.BATCH_SIZE,
+    "provider": te.PROVIDER,
+}
+_PROVIDER_DEFAULTS = {
+    name: {**cfg, "api_key": ""} for name, cfg in te.PROVIDERS.items()
+}
+
+
+def _validate_settings(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="Settings must be a JSON object")
+
+    def fail(key: str):
+        raise HTTPException(status_code=400, detail=f"Invalid {key}")
+
+    cfg = {}
+    for key in ("mode", "provider", "model", "translate_langs", "currency", "output_prefix"):
+        value = raw.get(key, "")
+        if not isinstance(value, str):
+            fail(key)
+        cfg[key] = value.strip()
+    cfg["mode"] = (cfg["mode"] or "commercial").lower()
+    cfg["provider"] = (cfg["provider"] or _RUNTIME_DEFAULTS["provider"]).lower()
+    cfg["currency"] = (cfg["currency"] or _RUNTIME_DEFAULTS["currency"]).upper()
+    cfg["output_prefix"] = cfg["output_prefix"] or _RUNTIME_DEFAULTS["output_prefix"]
+    if cfg["mode"] not in ("commercial", "public_sector"):
+        fail("mode")
+    if cfg["provider"] not in _PROVIDER_DEFAULTS:
+        fail("provider")
+    if not re.fullmatch(r"[A-Z]{3}", cfg["currency"]):
+        fail("currency")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", cfg["output_prefix"]):
+        fail("output_prefix")
+    if len(cfg["model"]) > 256:
+        fail("model")
+    for key in ("translate_enabled", "offline"):
+        value = raw.get(key, False)
+        if not isinstance(value, bool):
+            fail(key)
+        cfg[key] = value
+    langs = te.parse_lang_codes(cfg["translate_langs"])
+    if cfg["translate_enabled"] and (len(langs) > 2 or any(
+        not re.fullmatch(r"[a-z]{2}", code) for code in langs
+    )):
+        fail("translate_langs")
+    for key, upper in (("limit", 131), ("batch_size", 64), ("max_workers", 32)):
+        value = raw.get(key, _RUNTIME_DEFAULTS[key])
+        if type(value) is not int or not (1 <= value <= upper):
+            fail(key)
+        cfg[key] = value
+    return cfg
+
+
+def _reset_provider_config() -> None:
+    te.PROVIDERS = {name: dict(cfg) for name, cfg in _PROVIDER_DEFAULTS.items()}
+
+
 def _apply_runtime_config(cfg: Dict[str, Any], api_key: str) -> None:
-    te.TRANSLATE_ENABLED = bool(cfg.get("translate_enabled", False))
-    raw_langs = (cfg.get("translate_langs", "") or "").strip()
-    te.RAW_TRANSLATE_LANGS = raw_langs
+    te.TRANSLATE_ENABLED = cfg["translate_enabled"]
+    te.RAW_TRANSLATE_LANGS = cfg["translate_langs"] or ",".join(te.DEFAULT_LANGS)
     te.TRANSLATE_LANGS = te.validate_translation_settings(
-        te.TRANSLATE_ENABLED,
-        te.parse_lang_codes(raw_langs if raw_langs else ",".join(te.DEFAULT_LANGS)),
+        te.TRANSLATE_ENABLED, te.parse_lang_codes(te.RAW_TRANSLATE_LANGS)
     )
     te.TARGET_LANGS = te.TRANSLATE_LANGS if te.TRANSLATE_ENABLED else []
 
-    converter.CURRENCY = cfg.get("currency") or converter.CURRENCY
-    te.LIMIT = int(cfg.get("limit") or te.LIMIT)
-    converter.OUTPUT_PREFIX = cfg.get("output_prefix") or converter.OUTPUT_PREFIX
-
-    te.MAX_WORKERS = int(cfg.get("max_workers") or te.MAX_WORKERS)
-    te.BATCH_SIZE = int(cfg.get("batch_size") or te.BATCH_SIZE)
-
-    provider = (cfg.get("provider") or te.PROVIDER).lower()
-    te.PROVIDER = provider
-
-    model = (cfg.get("model") or "").strip()
-    if provider == "siliconflow":
-        te.SILICONFLOW_API_KEY = api_key
-        if model:
-            te.MODEL_ID = model
-    elif provider == "openrouter":
-        te.OPENROUTER_API_KEY = api_key
-        if model:
-            te.OPENROUTER_MODEL = model
-    elif provider == "openai":
-        te.OPENAI_API_KEY = api_key
-        if model:
-            te.OPENAI_MODEL = model
-    elif provider == "gemini":
-        te.GEMINI_API_KEY = api_key
-        if model:
-            te.GEMINI_MODEL = model
-
-    # Rebuild provider map
-    te.PROVIDERS = {
-        "siliconflow": {
-            "api_key": te.SILICONFLOW_API_KEY,
-            "model": te.MODEL_ID,
-            "base_url": "https://api.siliconflow.cn/v1",
-            "extra_headers": None,
-        },
-        "openrouter": {
-            "api_key": te.OPENROUTER_API_KEY,
-            "model": te.OPENROUTER_MODEL,
-            "base_url": "https://openrouter.ai/api/v1",
-            "extra_headers": {"X-Title": "ERPNext Czech COA Converter"},
-        },
-        "openai": {
-            "api_key": te.OPENAI_API_KEY,
-            "model": te.OPENAI_MODEL,
-            "base_url": "https://api.openai.com/v1",
-            "extra_headers": None,
-        },
-        "gemini": {
-            "api_key": te.GEMINI_API_KEY,
-            "model": te.GEMINI_MODEL,
-            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-            "extra_headers": None,
-        },
-    }
+    converter.CURRENCY = cfg["currency"]
+    converter.OUTPUT_PREFIX = cfg["output_prefix"]
+    te.LIMIT = cfg["limit"]
+    te.MAX_WORKERS = cfg["max_workers"]
+    te.BATCH_SIZE = cfg["batch_size"]
+    te.PROVIDER = cfg["provider"]
+    _reset_provider_config()
+    te.PROVIDERS[te.PROVIDER]["api_key"] = api_key
+    if cfg["model"]:
+        te.PROVIDERS[te.PROVIDER]["model"] = cfg["model"]
 
 
 async def _worker_loop():
@@ -245,12 +323,10 @@ async def _worker_loop():
                 offline = True
                 await _emit(job, {"type": "log", "message": "Missing API key → offline"})
 
-            # Prepare input file for public sector mode
+            # Use server-generated paths for either validated input format.
             input_file = ""
-            if mode == "public_sector" and job.uploaded_bytes:
-                stem = Path(job.input_name).stem or "input"
-                safe_name = f"{stem}{job.input_ext}"
-                input_path = tmp_dir / safe_name
+            if job.uploaded_bytes:
+                input_path = tmp_dir / f"input{job.input_ext}"
                 input_path.write_bytes(job.uploaded_bytes)
                 input_file = str(input_path)
 
@@ -281,6 +357,9 @@ async def _worker_loop():
             await _emit(job, {"type": "error", "message": job.error})
 
         finally:
+            job.api_key = None
+            job.uploaded_bytes = None
+            _reset_provider_config()
             await _emit(job, {"type": "done"})
             _job_queue.task_done()
 
@@ -319,20 +398,22 @@ async def create_job(
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid settings JSON")
 
-    mode = (settings.get("mode") or "commercial").lower()
-    if mode not in ("commercial", "public_sector"):
-        raise HTTPException(status_code=400, detail="Invalid mode")
+    settings = _validate_settings(settings)
+    mode = settings["mode"]
 
     content = None
     filename = "built-in"
     ext = ""
 
     if file and file.filename:
-        content = await file.read()
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"File too large (max {MAX_UPLOAD_MB}MB)")
         if content:
-            if len(content) > MAX_UPLOAD_BYTES:
-                raise HTTPException(status_code=413, detail=f"File too large (max {MAX_UPLOAD_MB}MB)")
-            _, ext = _detect_input_kind(content)
+            kind, ext = _detect_input_kind(content)
+            allowed = ("commercial_csv",) if mode == "commercial" else ("xml", "cis_polvyk_csv")
+            if kind not in allowed:
+                raise HTTPException(status_code=400, detail="Input format does not match mode")
             filename = Path(file.filename).name
 
     # For commercial mode, file upload is optional

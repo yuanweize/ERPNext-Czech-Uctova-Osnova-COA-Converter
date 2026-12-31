@@ -19,7 +19,7 @@
 
 <div align="center">
   <img src="assets/webui_preview.png" width="850" alt="ERPNext 捷克会计科目表转换器 Web 界面">
-  <p><em>ERPNext 捷克会计科目表转换器 Web 界面 — 支持商业版/公共部门双模式、AI 多语言翻译与一键导出 ERPNext 标准 CSV</em></p>
+  <p><em>使用内置公开商业会计科目表的本地离线运行（未调用外部翻译 API）。</em></p>
 </div>
 
 ## 快速开始
@@ -38,7 +38,7 @@ python erpnext_coa_translator.py --offline
 python erpnext_coa_translator.py
 
 # 生成公共部门科目表
-python erpnext_coa_translator.py --mode public_sector --input public_sector_data/uctosnova.xml --offline
+python erpnext_coa_translator.py --mode public_sector --input data/public_sector_data/uctosnova.xml --offline
 ```
 
 ## 商业版科目表架构
@@ -105,3 +105,7 @@ SILICONFLOW_API_KEY=your_key_here
 ## 许可证
 
 MIT License。详见 [LICENSE](LICENSE)。
+
+## 离线验证
+
+运行 `pip install -r requirements-test.txt` 和 `python -m unittest discover -s tests -v`。测试涵盖两种 CLI 模式、API 队列和 CSV 下载，不调用大模型。仅上传公开会计科目表，不上传私人账本。代码采用 MIT 许可证，参考资料仍遵循其来源的适用权利。

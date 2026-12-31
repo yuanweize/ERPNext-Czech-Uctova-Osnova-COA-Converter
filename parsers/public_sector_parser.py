@@ -18,7 +18,7 @@ from typing import List, Optional
 from parsers.base import AccountRow, BaseParser
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_XML = os.path.join(CURRENT_DIR, os.pardir, "public_sector_data", "uctosnova.xml")
+DEFAULT_XML = os.path.join(CURRENT_DIR, os.pardir, "data", "public_sector_data", "uctosnova.xml")
 
 # Root node display names (kept identical to legacy output for compatibility)
 ROOT_ASSET = "Assets - Aktiva - 资产"

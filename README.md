@@ -19,7 +19,7 @@
 
 <div align="center">
   <img src="assets/webui_preview.png" width="850" alt="ERPNext Czech COA Converter Web UI">
-  <p><em>ERPNext Czech Chart of Accounts Converter — Web UI for Decree 500/2002 conversion, AI translation, and ERPNext CSV export</em></p>
+  <p><em>Local offline run using built-in public commercial COA (no external translation API calls).</em></p>
 </div>
 
 ## Quick Start
@@ -40,7 +40,7 @@ python erpnext_coa_translator.py --offline
 python erpnext_coa_translator.py
 
 # Generate Public Sector COA
-python erpnext_coa_translator.py --mode public_sector --input public_sector_data/uctosnova.xml --offline
+python erpnext_coa_translator.py --mode public_sector --input data/public_sector_data/uctosnova.xml --offline
 ```
 
 ### Option B: Web UI
@@ -66,7 +66,7 @@ docker compose up --build
 │   └── public_sector_parser.py    # Public sector COA (Decree 410/2009)
 ├── data/commercial/               # Golden-source commercial data
 │   └── uctova_osnova_2024.csv     # Curated from Stormware/Pohoda PDF
-├── public_sector_data/            # Legacy public sector data
+├── data/public_sector_data/            # Legacy public sector data
 │   ├── uctosnova.xml
 │   └── CIS_POLVYK.CSV
 ├── translation_engine.py          # LLM translation pipeline
@@ -142,3 +142,7 @@ SILICONFLOW_API_KEY=your_key_here
 ## License
 
 MIT License. See [LICENSE](LICENSE).
+
+## Offline verification
+
+Run `pip install -r requirements-test.txt` and `python -m unittest discover -s tests -v`. The tests exercise both CLI modes, file handling, the API queue and CSV download without calling an LLM. Uploads are limited by MAX_UPLOAD_MB (20 MiB by default); the complete multipart request is additionally bounded to that file limit plus 64 KiB for headers and settings, before disk spooling. Only upload public accounting taxonomy; keep private ledgers and API credentials out of shared services. Code is MIT; included reference data retains any applicable source rights.

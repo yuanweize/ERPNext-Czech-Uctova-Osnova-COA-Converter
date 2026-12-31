@@ -19,7 +19,7 @@
 
 <div align="center">
   <img src="assets/webui_preview.png" width="850" alt="ERPNext Převodník české účtové osnovy Webové rozhraní">
-  <p><em>ERPNext Převodník české účtové osnovy — Webové rozhraní pro vyhlášku 500/2002 Sb., AI překlad a export do ERPNext CSV</em></p>
+  <p><em>Místní offline běh s vestavěnou veřejnou účtovou osnovou (bez volání externího API).</em></p>
 </div>
 
 ## Rychlý start
@@ -38,7 +38,7 @@ python erpnext_coa_translator.py --offline
 python erpnext_coa_translator.py
 
 # Generování účtové osnovy veřejného sektoru
-python erpnext_coa_translator.py --mode public_sector --input public_sector_data/uctosnova.xml --offline
+python erpnext_coa_translator.py --mode public_sector --input data/public_sector_data/uctosnova.xml --offline
 ```
 
 ## Architektura komerční účtové osnovy
@@ -105,3 +105,7 @@ SILICONFLOW_API_KEY=your_key_here
 ## Licence
 
 MIT License. Viz [LICENSE](LICENSE).
+
+## Offline ověření
+
+Spusťte `pip install -r requirements-test.txt` a `python -m unittest discover -s tests -v`. Testuje oba režimy CLI, frontu API a export CSV bez volání LLM. Nahrávejte pouze veřejnou účtovou osnovu, nikoli soukromé účetní záznamy. Kód je pod licencí MIT; referenční data podléhají případným právům jejich zdrojů.
