@@ -20,7 +20,8 @@ from typing import Any, Dict, Optional, Tuple
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from starlette.formparsers import MultiPartException
 
 import xml.etree.ElementTree as ET
 
@@ -31,6 +32,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+# Bound file data plus multipart headers and settings, independently of parser spooling.
+MAX_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 MAX_JOBS = int(os.getenv("MAX_JOBS", "100"))
 MAX_QUEUE = int(os.getenv("MAX_QUEUE", "50"))
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "3600"))
@@ -53,7 +56,63 @@ class JobState:
     api_key: Optional[str] = None
 
 
+class JobRequestSizeLimit:
+    """Reject oversized requests before multipart parsing can spool them to disk."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"].rstrip("/") != "/api/jobs"):
+            await self.app(scope, receive, send)
+            return
+
+        limit = MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
+        detail = "Job request body too large"
+        # Content-Length is only an optimization: stream accounting also covers
+        # chunked, missing, or understated length headers.
+        try:
+            lengths = [int(value) for name, value in scope.get("headers", [])
+                       if name.lower() == b"content-length"]
+        except ValueError:
+            await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(scope, receive, send)
+            return
+        if any(length < 0 for length in lengths):
+            await JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)(scope, receive, send)
+            return
+        if any(length > limit for length in lengths):
+            await JSONResponse({"detail": detail}, status_code=413)(scope, receive, send)
+            return
+
+        consumed = 0
+        overflow = False
+
+        async def bounded_receive():
+            nonlocal consumed, overflow
+            message = await receive()
+            if message["type"] == "http.request":
+                consumed += len(message.get("body", b""))
+                if consumed > limit:
+                    overflow = True
+                    # Older Starlette multipart parsers explicitly close any
+                    # partially opened files on this exception.
+                    raise MultiPartException(detail)
+            return message
+
+        async def bounded_send(message):
+            if overflow and message["type"] == "http.response.start":
+                # Request.form turns MultiPartException into HTTP 400; the
+                # actual problem is the size limit, so preserve its detail
+                # while returning the correct HTTP 413.
+                message = {**message, "status": 413}
+            await send(message)
+
+        await self.app(scope, bounded_receive, bounded_send)
+
+
 app = FastAPI(title="ERPNext COA Converter")
+app.add_middleware(JobRequestSizeLimit)
 
 _job_queue: "asyncio.Queue[str]" = asyncio.Queue()
 _jobs: Dict[str, JobState] = {}
@@ -127,7 +186,8 @@ def _detect_input_kind(content: bytes) -> Tuple[str, str]:
     # Commercial CSV (comma-delimited)
     reader2 = csv.DictReader(io.StringIO(text))
     headers2 = set(reader2.fieldnames or [])
-    comm_headers = {"account_number", "name_cz", "account_class"}
+    comm_headers = {"account_number", "name_cz", "account_class",
+                    "account_group", "type", "balance_side"}
     if comm_headers.issubset(headers2):
         return "commercial_csv", ".csv"
 

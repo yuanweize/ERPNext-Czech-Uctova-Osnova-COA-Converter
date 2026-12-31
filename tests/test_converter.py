@@ -1,7 +1,9 @@
 """Offline regression tests exercising the CLI and the actual FastAPI worker."""
+import asyncio
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +14,18 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-import web.server as server
+# Override deployment settings for the import-time runtime defaults and for
+# every offline CLI process, without requiring developers to change .env.
+TEST_ENV = {
+    "CURRENCY": "CZK", "OUTPUT_PREFIX": "erpnext_coa",
+    "PROVIDER": "siliconflow", "TRANSLATE_ENABLED": "false",
+    "SILICONFLOW_API_KEY": "", "OPENROUTER_API_KEY": "",
+    "OPENAI_API_KEY": "", "GEMINI_API_KEY": "",
+    "MAX_WORKERS": "16", "BATCH_SIZE": "8", "LIMIT": "131",
+    "PYTHON_DOTENV_DISABLED": "1",
+}
+with patch.dict(os.environ, TEST_ENV):
+    import web.server as server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,7 +37,8 @@ class ConverterTests(unittest.TestCase):
                 proc = subprocess.run(
                     [sys.executable, str(ROOT / "erpnext_coa_translator.py"),
                      "--mode", mode, "--offline", "--output-dir", output],
-                    cwd=output, capture_output=True, text=True, timeout=30
+                    cwd=output, env={**os.environ, **TEST_ENV},
+                    capture_output=True, text=True, timeout=30
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 path, = Path(output).glob(f"*_{mode}_*.csv")
@@ -79,6 +93,11 @@ class ConverterTests(unittest.TestCase):
                 r = client.post("/api/jobs", data={"settings_json": "{}"},
                                 files={"file": ("input.csv", b"123456")})
                 self.assertEqual(r.status_code, 413)
+            missing_headers = b"account_number,name_cz,account_class\n011,Software,0\n"
+            jobs_before = len(server._jobs)
+            r = client.post("/api/jobs", files={"file": ("input.csv", missing_headers)})
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertEqual(len(server._jobs), jobs_before)
             for payload, files, expected_count, expected_currency in (
                 ({"currency":"EUR", "output_prefix":"first", "offline":True}, None, 309, "EUR"),
                 ({"mode":"public_sector","offline":True},
@@ -106,3 +125,52 @@ class ConverterTests(unittest.TestCase):
                 self.assertTrue(all(not p["api_key"] for p in server.te.PROVIDERS.values()))
                 events = client.get(f"/api/jobs/{job_id}/events")
                 self.assertIn('"type": "done"', events.text)
+
+
+    def test_request_body_limit_rejects_before_form_parsing(self):
+        from starlette.formparsers import MultiPartParser
+        with TestClient(server.app) as client:
+            with patch.object(server, "MAX_UPLOAD_BYTES", 16), \
+                    patch.object(server, "MAX_MULTIPART_OVERHEAD_BYTES", 128), \
+                    patch.object(MultiPartParser, "parse") as parse:
+                r = client.post("/api/jobs", files={"file": ("input.csv", b"x" * 512)})
+                self.assertEqual(r.status_code, 413, r.text)
+                parse.assert_not_called()
+
+    def test_chunked_and_understated_length_abort_before_unbounded_spooling(self):
+        from starlette import formparsers
+        header = (b"--testboundary\r\nContent-Disposition: form-data; "
+                  b'name="file"; filename="input.csv"\r\n'
+                  b"Content-Type: application/octet-stream\r\n\r\n")
+        original = formparsers.SpooledTemporaryFile
+        for extra_headers in ([], [(b"content-length", b"1")]):
+            with self.subTest(extra_headers=extra_headers):
+                files = []
+                messages = iter([
+                    {"type": "http.request", "body": header+b"x"*100, "more_body": True},
+                    {"type": "http.request", "body": b"x"*256, "more_body": True},
+                ])
+                sent = []
+                def spool(*args, **kwargs):
+                    file = original(*args, **kwargs)
+                    files.append(file)
+                    return file
+                async def receive():
+                    return next(messages)
+                async def send(message):
+                    sent.append(message)
+                scope = {
+                    "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                    "method": "POST", "scheme": "http", "path": "/api/jobs",
+                    "raw_path": b"/api/jobs", "root_path": "", "query_string": b"",
+                    "headers": [(b"content-type", b"multipart/form-data; boundary=testboundary"),
+                                *extra_headers],
+                    "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+                }
+                with patch.object(server, "MAX_UPLOAD_BYTES", 16), \
+                        patch.object(server, "MAX_MULTIPART_OVERHEAD_BYTES", 256), \
+                        patch.object(formparsers, "SpooledTemporaryFile", side_effect=spool):
+                    asyncio.run(server.app(scope, receive, send))
+                self.assertEqual(sent[0]["status"], 413, sent)
+                self.assertTrue(files)
+                self.assertTrue(all(f.closed for f in files))

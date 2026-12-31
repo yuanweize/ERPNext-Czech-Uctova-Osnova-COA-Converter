@@ -145,4 +145,4 @@ MIT License. See [LICENSE](LICENSE).
 
 ## Offline verification
 
-Run `pip install -r requirements-test.txt` and `python -m unittest discover -s tests -v`. The tests exercise both CLI modes, file handling, the API queue and CSV download without calling an LLM. Only upload public accounting taxonomy; keep private ledgers and API credentials out of shared services. Code is MIT; included reference data retains any applicable source rights.
+Run `pip install -r requirements-test.txt` and `python -m unittest discover -s tests -v`. The tests exercise both CLI modes, file handling, the API queue and CSV download without calling an LLM. Uploads are limited by MAX_UPLOAD_MB (20 MiB by default); the complete multipart request is additionally bounded to that file limit plus 64 KiB for headers and settings, before disk spooling. Only upload public accounting taxonomy; keep private ledgers and API credentials out of shared services. Code is MIT; included reference data retains any applicable source rights.
